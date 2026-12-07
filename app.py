@@ -31,7 +31,7 @@ COLLECTION_NAME = "chinese_multimodal_search_v2"
 model_dir = Path(__file__).resolve().parent / "models"
 model_dir.mkdir(parents=True, exist_ok=True)
 
-detector = YOLO(str(model_dir / "yolov8n.pt"))
+detector = YOLO(str(model_dir / "yolo11m.pt"))
 
 clip_cache = str(model_dir / "huggingface")
 # 使用 Large 版本的 Chinese-CLIP，对颜色、衣着、动作等细粒度特征识别更准（输出维度 768）
