@@ -1,3 +1,5 @@
+# 多模态目标检索服务：/index 按目标入库，/search 检索并返回标注图片 ZIP。
+# 导入本模块时会连接 Milvus、加载模型并初始化集合，启动前需确保服务可用。
 import io
 import os
 import zipfile
@@ -34,7 +36,7 @@ model_dir.mkdir(parents=True, exist_ok=True)
 detector = YOLO(str(model_dir / "yolo11m.pt"))
 
 clip_cache = str(model_dir / "huggingface")
-# 使用 Large 版本的 Chinese-CLIP，对颜色、衣着、动作等细粒度特征识别更准（输出维度 768）
+# 此模型投影后的图文向量均为 768 维，必须与下面集合中的向量字段维度一致。
 MODEL_NAME = "OFA-Sys/chinese-clip-vit-large-patch14"
 clip_model = ChineseCLIPModel.from_pretrained(
     MODEL_NAME,
@@ -48,9 +50,11 @@ clip_processor = ChineseCLIPProcessor.from_pretrained(
 
 # ================= 2. 创建支持多向量字段的集合 =================
 def init_collection():
+    # 已存在的集合直接复用；更换模型或维度时需另建集合并重新入库。
     if client.has_collection(COLLECTION_NAME):
         return
 
+    # 主键由 Milvus 生成；动态字段用于保存未显式声明的 bbox 坐标。
     schema = client.create_schema(auto_id=True, enable_dynamic_field=True)
     schema.add_field(field_name="id", datatype=DataType.INT64, is_primary=True)
     schema.add_field(field_name="image_vector", datatype=DataType.FLOAT_VECTOR, dim=768)
@@ -72,15 +76,20 @@ init_collection()
 
 # ================= 3. 中文特征提取函数 =================
 def get_image_embedding(pil_img: Image.Image) -> list:
+    # 单张图片返回一维向量列表，供 Milvus 写入或检索使用。
     inputs = clip_processor(images=pil_img, return_tensors="pt")
     with torch.no_grad():
+        # 当前 Transformers 返回模型输出对象；pooler_output 已完成图像投影。
         features = clip_model.get_image_features(**inputs).pooler_output
+    # 沿特征维做 L2 归一化，保留批次维以便广播。
     features = features / features.norm(dim=-1, keepdim=True)
     return features.squeeze().tolist()
 
 def get_text_embedding(text: str) -> list:
+    # 文本投影到与图像相同的向量空间，因此可用于跨模态检索。
     inputs = clip_processor(text=[text], return_tensors="pt", padding=True, truncation=True)
     with torch.no_grad():
+        # 使用投影后的池化向量，而不是逐 token 的 last_hidden_state。
         features = clip_model.get_text_features(**inputs).pooler_output
     features = features / features.norm(dim=-1, keepdim=True)
     return features.squeeze().tolist()
@@ -88,6 +97,8 @@ def get_text_embedding(text: str) -> list:
 # 辅助函数：支持在图片上绘制中文标签（解决 cv2.putText 中文乱码）
 @lru_cache(maxsize=1)
 def get_chinese_font():
+    # 优先使用环境变量指定的字体，再尝试项目字体及系统字体；成功后缓存。
+    # 修改字体配置后需重启服务，使缓存失效。
     windows_fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
     candidates = [
         os.environ.get("CHINESE_FONT_PATH"),
@@ -104,6 +115,7 @@ def get_chinese_font():
                 return ImageFont.truetype(str(font_path), 22)
             except OSError:
                 continue
+    # 默认 Pillow 字体不保证包含中文字形，因此缺少中文字体时明确报错。
     raise HTTPException(
         status_code=500,
         detail="未找到可用中文字体，请设置 CHINESE_FONT_PATH 为中文字体文件的完整路径。",
@@ -111,6 +123,8 @@ def get_chinese_font():
 
 
 def draw_chinese_boxes(cv2_img, hits):
+    # 输入、输出均为 OpenCV 的 BGR 数组；Pillow 绘字时需转换为 RGB。
+    # hits 中 bbox 为原图像素坐标 [左, 上, 右, 下]，附带标签和检索得分。
     rgb_img = cv2.cvtColor(cv2_img, cv2.COLOR_BGR2RGB)
     pil_img = Image.fromarray(rgb_img)
     draw = ImageDraw.Draw(pil_img)
@@ -130,6 +144,7 @@ async def index_image_api(
     file: UploadFile = File(...),
     description: str = Form(default="")  # 可选：整图或场景的补充文本描述
 ):
+    # 保存原图供检索命中后绘制；相对路径基于服务启动目录。
     os.makedirs("uploaded_scenes", exist_ok=True)
     save_path = os.path.join("uploaded_scenes", file.filename)
 
@@ -140,6 +155,7 @@ async def index_image_api(
     pil_img = Image.open(io.BytesIO(content)).convert("RGB")
     results = detector(save_path)[0]
 
+    # 一条记录对应一个检测目标；同一张原图可能产生多条记录。
     records = []
     for box in results.boxes:
         x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
@@ -172,20 +188,17 @@ async def index_image_api(
 
 
 # ================= 5. 接口二：多模态混合检索 + 全部达标图片打包下载 =================
-# • 纯文字搜图的优势：在模式 3 中，即使入库图片时你没有填写任何 description，由于 CLIP 模型将图片和文字映射到了同一个向量空间，+
-# 用文本向量 query_txt_vec 直接去搜 image_vector 字段，依然能精准框出画面里的对应物体
-# （比如入库时图里有狗但没写备注，搜索 "a cute dog" 也能直接框出来）。
-# • Swagger UI 测试注意：在 http://localhost:8000/docs 测试“仅文字搜索”时，
-# 需要取消勾选 file 参数右侧的 Send empty value 复选框，避免浏览器发送空文件流。
+# 图文向量共享空间，纯文字查询可直接检索 image_vector
+# 由于文本空间和图像空间的分布差异，即便非常匹配（如“穿红衣服的女人”），余弦相似度也通常落在 0.28 ~ 0.38 之间（不匹配的普通路人通常在 0.18 ~ 0.24）
 @app.post("/search")
 async def search_and_draw_api(
-    file: Optional[UploadFile] = File(default=None),  # 改为可选
-    query_text: Optional[str] = Form(default=None),   # 改为可选
-    # 相似度阈值：跨模态(文搜图)余弦相似度通常在 0.25~0.38 之间；同模态(图搜图)通常在 0.70~0.90 之间
+    file: Optional[UploadFile] = File(default=None),
+    query_text: Optional[str] = Form(default=None),
+    # 单路检索过滤余弦分数，混合检索过滤重排分数；阈值需按实际数据调整。
     score_threshold: Optional[float] = Form(default=None),
-    image_weight: float = Form(default=0.7),
+    image_weight: float = Form(default=0.7),  # 两个权重仅在图文同时输入时使用
     text_weight: float = Form(default=0.3),
-    top_k: int = Form(default=15)
+    top_k: int = Form(default=15)  # 候选目标数，不是图片数；先取候选，再按阈值过滤
 ):
     has_image = file is not None and file.filename != ""
     has_text = query_text is not None and query_text.strip() != ""
@@ -197,12 +210,12 @@ async def search_and_draw_api(
             content={"message": "请至少提供查询图片 (file) 或查询文本 (query_text) 中的一项"}
         )
 
-    # 自动根据检索模式设置合理的默认余弦相似度阈值
+    # 各模式使用独立的经验阈值；混合重排分数与单路余弦分数不可直接等同。
     if score_threshold is None:
         if has_image and not has_text:
             score_threshold = 0.75   # 纯图搜图：同模态向量相似度高
         elif has_text and not has_image:
-            score_threshold = 0.28   # 纯文搜图：跨模态向量余弦相似度普遍在 0.28~0.38 之间
+            score_threshold = 0.28   # 纯文搜图的默认阈值，可由请求覆盖
         else:
             score_threshold = 0.50   # 图文混合加权分数
 
@@ -210,7 +223,8 @@ async def search_and_draw_api(
     query_img_vec = get_image_embedding(Image.open(io.BytesIO(await file.read())).convert("RGB")) if has_image else None
     query_txt_vec = get_text_embedding(query_text.strip()) if has_text else None
 
-    # 模式 1：图文同传 -> 混合检索
+    # 模式 1：两路查询都检索 image_vector，再加权重排。
+    # 当前搜索逻辑未使用入库保存的 text_vector 字段。
     if has_image and has_text:
         req_img = AnnSearchRequest(data=[query_img_vec],
                                    anns_field="image_vector",
@@ -238,7 +252,7 @@ async def search_and_draw_api(
             output_fields=["image_path", "bbox", "label"]
         )
 
-    # 模式 3：仅传文字 -> 直接用文本向量对比视觉特征 (image_vector)，精准捕捉颜色/衣着等细节
+    # 模式 3：仅传文字 -> 用文本向量检索图像向量，匹配目标的视觉语义。
     else:
         search_res = client.search(
             collection_name=COLLECTION_NAME,
@@ -248,23 +262,12 @@ async def search_and_draw_api(
             output_fields=["image_path", "bbox", "label"]
         )
 
-    # Milvus
-    # 支持哪些常见的过滤语法？
-    #
-    # • 基础比较： ==, !=, >, >=, <, <= （如
-    # age > 20）
-    # • 范围与集合： in, not in, and, or, not（如
-    # city in ["Beijing", "Shanghai"]）
-    # • 字符串模糊匹配：like（如
-    # image_path
-    # like
-    # "/2026/05/%"）
-    # • JSON / 数组过滤：原生支持
-    # JSON
-    # 动态字段（如
-    # meta["weather"] == "sunny"）和数组检索（ARRAY_CONTAINS）。
-    # 模式 3：仅提供文字 -> 跨模态文搜图（同时匹配图像视觉特征与文本标签特征）
-    # else:
+    # Milvus支持哪些常见的过滤语法？
+    # • 基础比较： ==, !=, >, >=, <, <= （如 age > 20）
+    # • 范围与集合： in, not in, and, or, not（如 city in ["Beijing", "Shanghai"]）
+    # • 字符串模糊匹配：like（如 image_path like "/2026/05/%"）
+    # • JSON / 数组过滤：原生支持JSON动态字段（如meta["weather"] == "sunny"）和数组检索（ARRAY_CONTAINS）
+    # 例如：
     #     req_cross_modal = AnnSearchRequest(
     #         data=[query_txt_vec],
     #         anns_field="image_vector",  # CLIP 文本向量可直接检索图像向量空间
@@ -274,15 +277,17 @@ async def search_and_draw_api(
     #         limit=top_k
     #     )
     # ================= 核心：执行相似度阈值过滤 =================
+    # 按原图路径合并达标目标，保证每张原图只输出一次。
     grouped_hits = defaultdict(list)
     highest_score = 0.0
 
+    # 每次只提交一个查询向量，因此读取第一组检索结果。
     if search_res and search_res[0]:
         for hit in search_res[0]:
             score = hit["distance"]
             if score > highest_score:
                 highest_score = score
-            # 严格过滤掉低于阈值的假阳性结果
+            # 仅保留达到阈值的候选；分数并非目标正确匹配的概率。
             if score >= score_threshold:
                 entity = hit["entity"]
                 display_label = query_text.strip() if has_text else entity["label"]
@@ -301,6 +306,7 @@ async def search_and_draw_api(
         )
 
     # 每张达标图片输出一次，并绘制该图的全部命中框；支持中文文件路径。
+    # ZIP 在内存中完整生成后返回；JPEG 已压缩，打包时无需再次压缩。
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as results_zip:
         for index, (image_path, hits) in enumerate(grouped_hits.items(), start=1):
@@ -313,7 +319,9 @@ async def search_and_draw_api(
             success, encoded_img = cv2.imencode(".jpg", result_img)
             if not success:
                 raise HTTPException(status_code=500, detail=f"结果图片编码失败：{image_path}")
+            # 序号避免不同目录下的同名图片在 ZIP 中重名。
             results_zip.writestr(f"{index:03d}_{Path(image_path).stem}.jpg", encoded_img.tobytes())
+    # 写入后游标位于末尾，发送响应前必须回到开头。
     archive.seek(0)
     return StreamingResponse(
         archive,
